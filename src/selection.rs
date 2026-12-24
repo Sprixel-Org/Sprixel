@@ -10,11 +10,29 @@ use crate::tools::{polygon_fill, Tool};
 /// Changes over at least this many pixels run on a worker thread. Smaller ones run at once.
 pub(crate) const BACKGROUND_CHANGE_PIXELS: usize = 256 * 256;
 
-/// A pixel change that a worker thread is still working out. Its changes go in, as one undo step, once it finishes.
+/// A change that a worker thread is still working out. It goes in, as one undo step, once it finishes.
 pub(crate) struct PendingChange {
-    done: std::sync::mpsc::Receiver<Vec<(i32, i32, Rgba)>>,
+    done: std::sync::mpsc::Receiver<Outcome>,
     frame: usize,
     layer: usize,
+    /// Status line to show once a whole-sprite change lands.
+    status: &'static str,
+}
+
+/// What a worker thread produced.
+enum Outcome {
+    /// Changed pixels of the current cel.
+    Pixels(Vec<(i32, i32, Rgba)>),
+    /// The new canvas size and the new cels of every frame, one list per frame.
+    Sprite { w: usize, h: usize, cels: Vec<Vec<std::sync::Arc<Image>>> },
+}
+
+/// Runs `f` on every cel, keeping the frames' shape.
+fn transform_all(
+    cels: Vec<Vec<std::sync::Arc<Image>>>,
+    f: &impl Fn(&Image) -> Image,
+) -> Vec<Vec<std::sync::Arc<Image>>> {
+    cels.into_iter().map(|frame| frame.iter().map(|c| std::sync::Arc::new(f(c))).collect()).collect()
 }
 
 /// Whether the selection `selection`, with its `mask`, picks (x, y). A mask counts only with its own rectangle.
@@ -576,37 +594,95 @@ impl App {
         &mut self,
         work: impl FnOnce(Image, IRect, Option<IRect>, Option<SelectionMask>) -> Vec<(i32, i32, Rgba)> + Send + 'static,
     ) {
+        if !self.background_is_free() {
+            return;
+        }
         let bounds = self.doc.bounds();
-        self.commit_floating();
-        if self.pending_change.is_some() {
-            self.set_status("Still working on the last change");
-            return;
-        }
-        if self.drag.is_some() {
-            self.set_status("Finish the stroke first");
-            return;
-        }
         let selection = self.selection;
         let mask = self.selection_mask.clone().filter(|m| Some(m.rect) == selection);
         let cel = self.cel().clone();
+        self.spawn_change("", move || Outcome::Pixels(work(cel, bounds, selection, mask)));
+    }
+
+    /// Transforms every cel of every frame to fit a `w` by `h` canvas, as one undo step. A large sprite is worked out
+    /// on a worker thread; a small one at once. `status` is shown when the change lands (empty for none).
+    pub(crate) fn sprite_command(
+        &mut self,
+        w: usize,
+        h: usize,
+        status: &'static str,
+        f: impl Fn(&Image) -> Image + Send + 'static,
+    ) {
+        self.commit_floating();
+        let cels_in: Vec<Vec<std::sync::Arc<Image>>> = self.doc.frames.iter().map(|fr| fr.cels.clone()).collect();
+        let count: usize = cels_in.iter().map(Vec::len).sum();
+        if count * self.doc.w * self.doc.h < BACKGROUND_CHANGE_PIXELS {
+            let cels = transform_all(cels_in, &f);
+            self.land_sprite(Outcome::Sprite { w, h, cels }, status);
+            return;
+        }
+        if !self.background_is_free() {
+            return;
+        }
+        self.spawn_change(status, move || Outcome::Sprite { w, h, cels: transform_all(cels_in, &f) });
+    }
+
+    /// Whether a background change may start now. Commits any floating pixels first, and says why not otherwise.
+    fn background_is_free(&mut self) -> bool {
+        self.commit_floating();
+        if self.pending_change.is_some() {
+            self.set_status("Still working on the last change");
+            return false;
+        }
+        if self.drag.is_some() {
+            self.set_status("Finish the stroke first");
+            return false;
+        }
+        true
+    }
+
+    /// Starts `work` on a worker thread, to be applied by `finish_pending_change`.
+    fn spawn_change(&mut self, status: &'static str, work: impl FnOnce() -> Outcome + Send + 'static) {
         let (tx, done) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             // If the change was abandoned, nobody is waiting for the result, so a failed send is fine.
-            let _ = tx.send(work(cel, bounds, selection, mask));
+            let _ = tx.send(work());
         });
-        self.pending_change = Some(PendingChange { done, frame: self.frame, layer: self.layer });
+        self.pending_change = Some(PendingChange { done, frame: self.frame, layer: self.layer, status });
         self.set_status("Working on the change");
+    }
+
+    /// Puts a whole-sprite result in place, as one undo step. Refused when the frames no longer match.
+    fn land_sprite(&mut self, outcome: Outcome, status: &'static str) {
+        let Outcome::Sprite { w, h, cels } = outcome else { return };
+        if cels.len() != self.doc.frames.len() {
+            self.set_status("The sprite changed before the change finished");
+            return;
+        }
+        self.push_undo();
+        for (fr, new) in self.doc.frames.iter_mut().zip(cels) {
+            fr.cels = new;
+        }
+        if (w, h) != (self.doc.w, self.doc.h) {
+            self.fit_pending = true;
+        }
+        self.doc.w = w;
+        self.doc.h = h;
+        self.selection = None;
+        if !status.is_empty() {
+            self.set_status(status);
+        }
     }
 
     /// Applies the change a worker thread has finished, as one undo step. With `wait`, waits for it first. A change
     /// that is not finished yet is kept for the next poll.
     pub(crate) fn finish_pending_change(&mut self, wait: bool) {
         let Some(pending) = self.pending_change.take() else { return };
-        let changes = if wait {
+        let outcome = if wait {
             pending.done.recv().ok()
         } else {
             match pending.done.try_recv() {
-                Ok(changes) => Some(changes),
+                Ok(outcome) => Some(outcome),
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     self.pending_change = Some(pending);
                     return;
@@ -614,10 +690,15 @@ impl App {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
             }
         };
-        let Some(changes) = changes else {
+        let Some(outcome) = outcome else {
             self.set_status("The change stopped before it finished");
             return;
         };
+        if let Outcome::Sprite { .. } = outcome {
+            self.land_sprite(outcome, pending.status);
+            return;
+        }
+        let Outcome::Pixels(changes) = outcome else { return };
         if changes.is_empty() {
             self.set_status("No pixels to change");
             return;
@@ -2274,6 +2355,34 @@ mod background_change_tests {
         app.finish_pending_change(true);
         assert_eq!(app.cel().get(0, 0), [0, 255, 0, 255], "the matching colour is replaced");
         assert_eq!(app.cel().get(1, 0), CLEAR, "clear pixels are left alone");
+    }
+
+    #[test]
+    fn a_large_whole_sprite_flip_is_worked_out_on_a_worker_and_lands_as_one_undo_step() {
+        let mut app = large_app();
+        app.doc.new_frame_after(0);
+        app.doc.cel_mut(1, 0).set(0, 0, [1, 2, 3, 255]);
+        let before = app.cel().clone();
+        app.sprite_command(256, 256, "Flipped", |c| c.flipped_h());
+        assert!(app.pending_change.is_some(), "a two-frame 256 by 256 flip runs in the background");
+        assert_eq!(app.cel().get(0, 0), before.get(0, 0), "nothing changes until the worker finishes");
+        app.finish_pending_change(true);
+        assert_eq!(app.cel().get(0, 0), before.get(255, 0), "the cel is flipped");
+        assert_eq!(app.doc.frames[1].cels[0].get(255, 0), [1, 2, 3, 255], "every frame is flipped");
+        app.run(Cmd::Undo);
+        assert_eq!(app.cel().get(0, 0), before.get(0, 0), "one undo restores the sprite");
+    }
+
+    #[test]
+    fn a_small_whole_sprite_resize_runs_at_once_and_resizes_the_canvas() {
+        let mut app = App::new();
+        app.autosave = false;
+        app.reset_document(crate::doc::Sprite::new(4, 4), None, "Small".into());
+        app.cel_mut().set(0, 0, [9, 9, 9, 255]);
+        app.sprite_command(8, 8, "", |c| c.scaled(8, 8));
+        assert!(app.pending_change.is_none());
+        assert_eq!((app.doc.w, app.doc.h), (8, 8));
+        assert_eq!(app.cel().get(1, 1), [9, 9, 9, 255], "the corner pixel grows to a block");
     }
 
     #[test]

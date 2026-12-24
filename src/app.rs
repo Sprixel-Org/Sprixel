@@ -2256,17 +2256,13 @@ impl App {
         if w > MAX_SIDE || h > MAX_SIDE {
             return Err(format!("That would make the sprite more than {MAX_SIDE} pixels on one side"));
         }
-        self.push_undo();
-        self.doc.map_cels(w, h, |img| img.slant(amount, period, vertical, centred));
-        self.selection = None;
-        self.fit_pending = true;
         let what = match (vertical, centred) {
             (false, false) => "Skewed horizontally",
             (true, false) => "Skewed vertically",
             (false, true) => "Sheared horizontally",
             (true, true) => "Sheared vertically",
         };
-        self.set_status(what);
+        self.sprite_command(w, h, what, move |img| img.slant(amount, period, vertical, centred));
         Ok(())
     }
 
@@ -4381,7 +4377,6 @@ impl App {
                         "Turning part of the sprite a quarter turn needs a square canvas; turn the whole sprite",
                     );
                 } else {
-                    self.push_undo();
                     let op: fn(&Image) -> Image = match cmd {
                         FlipH => Image::flipped_h,
                         FlipV => Image::flipped_v,
@@ -4391,13 +4386,14 @@ impl App {
                     };
                     let (cw, ch) = if quarter { (h, w) } else { (w, h) };
                     if scope == TransformScope::Sprite {
-                        self.doc.map_cels(cw, ch, op);
+                        self.sprite_command(cw, ch, "", op);
                     } else {
+                        self.push_undo();
                         let current = (self.frame, self.layer);
                         let frames = self.frame_range();
                         self.doc.map_cels_where(cw, ch, |fi, li| scope.covers(fi, li, current, &frames), op);
+                        self.selection = None;
                     }
-                    self.selection = None;
                 }
             }
             SetTransformScope(scope) => self.transform_scope = scope,
@@ -6296,10 +6292,7 @@ impl App {
             ModalKind::ResizeSprite => match (num(&m.fields[0]), num(&m.fields[1])) {
                 (Some(w @ 1..=MAX_SIDE), Some(h @ 1..=MAX_SIDE)) => {
                     if (w, h) != (self.doc.w, self.doc.h) {
-                        self.push_undo();
-                        self.doc.map_cels(w, h, |c| c.scaled(w, h));
-                        self.selection = None;
-                        self.fit_pending = true;
+                        self.sprite_command(w, h, "", move |c| c.scaled(w, h));
                     }
                     Ok(())
                 }
