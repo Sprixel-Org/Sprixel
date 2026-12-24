@@ -1575,6 +1575,8 @@ pub struct App {
     pub drag: Option<Drag>,
     /// A slow change that a worker thread is still working out; see `selection.rs`.
     pub(crate) pending_change: Option<crate::selection::PendingChange>,
+    /// A large dialog preview a worker thread is still working out; see `refresh_preview`.
+    pub(crate) preview_pending: Option<PendingPreview>,
     pub(crate) last_paint: Option<(i32, i32)>,
     pub path: Option<PathBuf>,
     pub name: String,
@@ -1822,6 +1824,7 @@ impl App {
             history: Default::default(),
             drag: None,
             pending_change: None,
+            preview_pending: None,
             last_paint: None,
             path: None,
             name: "Untitled".into(),
@@ -2291,23 +2294,80 @@ impl App {
 
     /// Recomputes the preview of the open filter dialog when its values, the cel or the selection changed.
     /// Cheap when nothing has changed. The preview is skipped while a floating selection is being moved.
+    /// The key that says which values a preview is for: the dialog's kind and values, and the cel and selection.
+    fn preview_key(&self) -> Option<String> {
+        let m = self.modal.as_ref()?;
+        Some(format!("{:?}|{:?}|{}|{}|{:?}", m.kind, m.fields, self.frame, self.layer, self.selection))
+    }
+
+    /// Puts in a worker's preview once it is ready, if the dialog still has the values it was made for.
+    pub(crate) fn poll_preview(&mut self) {
+        let Some(pending) = self.preview_pending.take() else { return };
+        match pending.done.try_recv() {
+            Ok(cel) => {
+                if self.preview_key().as_deref() == Some(pending.key.as_str()) {
+                    self.preview = Some(Preview { key: pending.key, frame: pending.frame, layer: pending.layer, cel });
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => self.preview_pending = Some(pending),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+        }
+    }
+
+    /// Works out a large preview on a worker thread: the filter's result for the selection, applied to a copy of
+    /// the cel.
+    fn start_preview(&self, key: String, filter: ModalFilter) -> PendingPreview {
+        let cel = self.cel().clone();
+        let bounds = self.doc.bounds();
+        let selection = self.selection;
+        let mask = self.selection_mask.clone().filter(|m| Some(m.rect) == selection);
+        let (tx, done) = std::sync::mpsc::channel();
+        let (frame, layer) = (self.frame, self.layer);
+        std::thread::spawn(move || {
+            let filtered = filter(&cel);
+            let changes =
+                crate::selection::changes_in(&cel, bounds, selection, mask.as_ref(), |x, y, _| filtered.get(x, y));
+            let mut out = cel;
+            for (x, y, c) in changes {
+                out.set(x, y, c);
+            }
+            // If the dialog closed meanwhile, nobody is waiting, so a failed send is fine.
+            let _ = tx.send(out);
+        });
+        PendingPreview { key, frame, layer, done }
+    }
+
     pub(crate) fn refresh_preview(&mut self) {
-        let Some(m) = &self.modal else {
+        let Some(key) = self.preview_key() else {
             self.preview = None;
+            self.preview_pending = None;
             return;
         };
-        let key = format!("{:?}|{:?}|{}|{}|{:?}", m.kind, m.fields, self.frame, self.layer, self.selection);
         if self.preview.as_ref().is_some_and(|p| p.key == key) {
             return;
         }
+        if self.preview_pending.as_ref().is_some_and(|p| p.key == key) {
+            return;
+        }
+        let Some(m) = &self.modal else { return };
         let (kind, fields) = (m.kind.clone(), m.fields.clone());
-        self.preview = None;
         if self.floating.is_some() {
+            self.preview = None;
+            self.preview_pending = None;
             return;
         }
         let Some(Ok(filter)) = modal_filter(&kind, &fields) else {
+            self.preview = None;
+            self.preview_pending = None;
             return;
         };
+        if self.change_is_large() {
+            // The last preview stays on the canvas until the new one is ready.
+            self.preview_pending = Some(self.start_preview(key, filter));
+            return;
+        }
+        self.preview = None;
+        self.preview_pending = None;
         let filtered = filter(self.cel());
         let changes = self.selection_changes(|x, y, _| filtered.get(x, y));
         let mut cel = self.cel().clone();
@@ -2342,6 +2402,7 @@ impl App {
     pub fn tick(&mut self, dt_ms: f64) {
         self.poll_save(false);
         self.finish_pending_change(false);
+        self.poll_preview();
         self.poll_exports();
         self.poll_file_dialog();
         if let Some((outcome, manual)) = self.updates.poll() {
@@ -7105,6 +7166,15 @@ pub(crate) struct Preview {
     pub cel: Image,
 }
 
+/// A dialog preview that a worker thread is still working out. It lands in `App::preview` once it is ready,
+/// if the dialog still has the values it was made for.
+pub(crate) struct PendingPreview {
+    key: String,
+    frame: usize,
+    layer: usize,
+    done: std::sync::mpsc::Receiver<Image>,
+}
+
 /// A filter, as a function of the cel's image.
 type ModalFilter = Box<dyn Fn(&Image) -> Image + Send>;
 
@@ -8572,5 +8642,73 @@ mod tests {
         assert!(app.settings_dirty, "a change is written out with the other preferences");
         app.run(Cmd::SetFrameRate(2));
         assert_eq!(app.frame_rate, 15, "the same limits as a settings file");
+    }
+}
+
+#[cfg(test)]
+mod preview_worker_tests {
+    use super::*;
+
+    /// A 256 by 256 sprite with a pattern on it: a large enough area for a worker thread.
+    fn large_app() -> App {
+        let mut app = App::new();
+        app.autosave = false;
+        app.reset_document(crate::doc::Sprite::new(256, 256), None, "Large".into());
+        for y in 0..256 {
+            for x in 0..256 {
+                if (x + y) % 3 == 0 {
+                    app.cel_mut().set(x, y, [200, 30, 30, 255]);
+                }
+            }
+        }
+        app
+    }
+
+    /// Polls until the worker's preview has landed, or gives up after a few seconds.
+    fn wait_for_preview(app: &mut App) {
+        for _ in 0..3000 {
+            app.poll_preview();
+            if app.preview.is_some() || app.preview_pending.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_large_dialog_preview_is_worked_out_on_a_worker_and_matches_the_filter_at_once() {
+        let mut app = large_app();
+        let before = app.cel().clone();
+        let expected = crate::effects::dither(&before, 4);
+        app.modal = Some(Modal::new(ModalKind::Dither, vec!["4".into()]));
+        app.refresh_preview();
+        assert!(app.preview_pending.is_some(), "a large preview is worked out in the background");
+        assert!(app.preview.is_none(), "nothing shows until the worker is done");
+        wait_for_preview(&mut app);
+        let preview = app.preview.as_ref().expect("the preview lands");
+        for y in 0..256 {
+            for x in 0..256 {
+                assert_eq!(preview.cel.get(x, y), expected.get(x, y), "pixel ({x}, {y})");
+            }
+        }
+        assert_eq!(app.cel().get(0, 0), before.get(0, 0), "the cel itself is not changed by a preview");
+    }
+
+    #[test]
+    fn a_preview_for_values_the_dialog_no_longer_has_is_dropped() {
+        let mut app = large_app();
+        app.modal = Some(Modal::new(ModalKind::Dither, vec!["4".into()]));
+        app.refresh_preview();
+        // The dialog changes before the worker finishes: the old result must not land.
+        app.modal.as_mut().unwrap().fields[0] = "8".into();
+        for _ in 0..3000 {
+            app.poll_preview();
+            if app.preview_pending.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(app.preview_pending.is_none(), "the worker's result was taken");
+        assert!(app.preview.is_none(), "a result for 4 levels is not shown for 8");
     }
 }

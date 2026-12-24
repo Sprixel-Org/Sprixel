@@ -35,7 +35,7 @@ fn weight_at(selection: Option<IRect>, mask: Option<&SelectionMask>, x: i32, y: 
 
 /// The pixels of `cel` inside the selection (or all of `bounds` with none), as `(x, y, new)`. `f` gives each pixel's
 /// new colour, blended by its weight in the mask. Pixels that would not change are left out. Reads only.
-fn changes_in(
+pub(crate) fn changes_in(
     cel: &Image,
     bounds: IRect,
     selection: Option<IRect>,
