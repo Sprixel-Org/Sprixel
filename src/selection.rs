@@ -524,7 +524,7 @@ impl App {
     }
 
     /// Runs a colour command on the selection and reports how many pixels it changed.
-    pub(crate) fn colours_command(&mut self, f: fn(crate::core::Rgba) -> crate::core::Rgba) {
+    pub(crate) fn colours_command(&mut self, f: impl Fn(crate::core::Rgba) -> crate::core::Rgba + Send + 'static) {
         if self.change_is_large() {
             self.start_background_change(move |cel, bounds, selection, mask| {
                 changes_in(&cel, bounds, selection, mask.as_ref(), |_, _, old| f(old))
@@ -563,7 +563,7 @@ impl App {
     }
 
     /// Whether a change over the selection (or the whole cel) is large enough for a worker thread.
-    fn change_is_large(&self) -> bool {
+    pub(crate) fn change_is_large(&self) -> bool {
         let bounds = self.doc.bounds();
         let area = self.selection.unwrap_or(bounds).intersect(&bounds);
         (area.w.max(0) as usize) * (area.h.max(0) as usize) >= BACKGROUND_CHANGE_PIXELS
@@ -2244,6 +2244,36 @@ mod background_change_tests {
                 assert_eq!(app.cel().get(x, y), at_once.cel().get(x, y), "pixel ({x}, {y})");
             }
         }
+    }
+
+    #[test]
+    fn a_large_dialog_filter_is_worked_out_on_a_worker_and_matches_the_same_filter_at_once() {
+        let mut app = large_app();
+        let before = app.cel().clone();
+        let expected = crate::effects::dither(&before, 4);
+        app.modal = Some(crate::app::Modal::new(crate::app::ModalKind::Dither, vec!["4".into()]));
+        app.modal_accept(0);
+        assert!(app.pending_change.is_some(), "a 256 by 256 dither runs in the background");
+        app.finish_pending_change(true);
+        for y in 0..256 {
+            for x in 0..256 {
+                assert_eq!(app.cel().get(x, y), expected.get(x, y), "pixel ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_replace_colour_is_worked_out_on_a_worker() {
+        let mut app = large_app();
+        app.modal = Some(crate::app::Modal::new(
+            crate::app::ModalKind::ReplaceColour,
+            vec!["#c81e1e".into(), "#00ff00".into()],
+        ));
+        app.modal_accept(0);
+        assert!(app.pending_change.is_some(), "the change over the whole cel runs in the background");
+        app.finish_pending_change(true);
+        assert_eq!(app.cel().get(0, 0), [0, 255, 0, 255], "the matching colour is replaced");
+        assert_eq!(app.cel().get(1, 0), CLEAR, "clear pixels are left alone");
     }
 
     #[test]

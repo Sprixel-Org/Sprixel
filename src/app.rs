@@ -2110,10 +2110,15 @@ impl App {
         } else if from == to {
             self.set_status("That pixel is already this colour");
         } else {
-            match self.adjust_colours(move |c| if c == from { to } else { c }) {
-                Ok(0) => self.set_status("No pixels of that colour in the selection"),
-                Ok(n) => self.set_status(format!("Recoloured {n} pixels to {}", hex(to))),
-                Err(e) => self.set_status(e),
+            let swap = move |c| if c == from { to } else { c };
+            if self.change_is_large() {
+                self.colours_command(swap);
+            } else {
+                match self.adjust_colours(swap) {
+                    Ok(0) => self.set_status("No pixels of that colour in the selection"),
+                    Ok(n) => self.set_status(format!("Recoloured {n} pixels to {}", hex(to))),
+                    Err(e) => self.set_status(e),
+                }
             }
         }
     }
@@ -6031,7 +6036,7 @@ impl App {
             | ModalKind::Convolve
             | ModalKind::ColourBalance) => match modal_filter(&kind, &m.fields) {
                 Some(Ok(filter)) => {
-                    self.filter_command_now(filter);
+                    self.filter_command(filter);
                     Ok(())
                 }
                 Some(Err(e)) => Err(e),
@@ -6039,10 +6044,15 @@ impl App {
             },
             ModalKind::ReplaceColour => match (parse_hex(&m.fields[0]), parse_hex(&m.fields[1])) {
                 (Some(from), Some(to)) => {
-                    match self.adjust_colours(move |c| if c == from { to } else { c }) {
-                        Ok(0) => self.set_status("No pixels of that colour"),
-                        Ok(n) => self.set_status(format!("Replaced {n} pixels")),
-                        Err(e) => self.set_status(e),
+                    let swap = move |c| if c == from { to } else { c };
+                    if self.change_is_large() {
+                        self.colours_command(swap);
+                    } else {
+                        match self.adjust_colours(swap) {
+                            Ok(0) => self.set_status("No pixels of that colour"),
+                            Ok(n) => self.set_status(format!("Replaced {n} pixels")),
+                            Err(e) => self.set_status(e),
+                        }
                     }
                     Ok(())
                 }
@@ -7096,9 +7106,9 @@ pub(crate) struct Preview {
 }
 
 /// A filter, as a function of the cel's image.
-type ModalFilter = Box<dyn Fn(&Image) -> Image>;
+type ModalFilter = Box<dyn Fn(&Image) -> Image + Send>;
 
-fn boxed(f: impl Fn(&Image) -> Image + 'static) -> ModalFilter {
+fn boxed(f: impl Fn(&Image) -> Image + Send + 'static) -> ModalFilter {
     Box::new(f)
 }
 
