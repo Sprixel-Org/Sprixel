@@ -4349,21 +4349,15 @@ impl App {
             }
             CropSprite => match self.selection.map(|r| r.intersect(&self.doc.bounds())) {
                 Some(r) if !r.is_empty() => {
-                    self.push_undo();
-                    self.doc.map_cels(r.w as usize, r.h as usize, |c| c.crop(r));
-                    self.selection = None;
-                    self.fit_pending = true;
-                    self.set_status(format!("Cropped to {} × {}", r.w, r.h));
+                    let status = format!("Cropped to {} × {}", r.w, r.h);
+                    self.sprite_command(r.w as usize, r.h as usize, status, move |c| c.crop(r));
                 }
                 _ => self.set_status("Select an area to crop to"),
             },
             TrimSprite => match self.doc.content_bounds() {
                 Some(r) if r != self.doc.bounds() => {
-                    self.push_undo();
-                    self.doc.map_cels(r.w as usize, r.h as usize, |c| c.crop(r));
-                    self.selection = None;
-                    self.fit_pending = true;
-                    self.set_status(format!("Trimmed to {} × {}", r.w, r.h));
+                    let status = format!("Trimmed to {} × {}", r.w, r.h);
+                    self.sprite_command(r.w as usize, r.h as usize, status, move |c| c.crop(r));
                 }
                 Some(_) => self.set_status("Nothing to trim"),
                 None => self.set_status("The sprite is empty"),
@@ -5976,12 +5970,9 @@ impl App {
                         self.use_default_palette();
                         self.set_status(format!("New {w} × {h} sprite"));
                     } else if (w, h) != (self.doc.w, self.doc.h) {
-                        self.push_undo();
                         let ox = (w as i32 - self.doc.w as i32) / 2;
                         let oy = (h as i32 - self.doc.h as i32) / 2;
-                        self.doc.map_cels(w, h, |c| c.recanvased(w, h, ox, oy));
-                        self.selection = None;
-                        self.fit_pending = true;
+                        self.sprite_command(w, h, "", move |c| c.recanvased(w, h, ox, oy));
                     }
                     Ok(())
                 }

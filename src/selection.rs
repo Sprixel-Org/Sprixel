@@ -16,7 +16,7 @@ pub(crate) struct PendingChange {
     frame: usize,
     layer: usize,
     /// Status line to show once a whole-sprite change lands.
-    status: &'static str,
+    status: String,
 }
 
 /// What a worker thread produced.
@@ -601,7 +601,7 @@ impl App {
         let selection = self.selection;
         let mask = self.selection_mask.clone().filter(|m| Some(m.rect) == selection);
         let cel = self.cel().clone();
-        self.spawn_change("", move || Outcome::Pixels(work(cel, bounds, selection, mask)));
+        self.spawn_change(String::new(), move || Outcome::Pixels(work(cel, bounds, selection, mask)));
     }
 
     /// Transforms every cel of every frame to fit a `w` by `h` canvas, as one undo step. A large sprite is worked out
@@ -610,15 +610,16 @@ impl App {
         &mut self,
         w: usize,
         h: usize,
-        status: &'static str,
+        status: impl Into<String>,
         f: impl Fn(&Image) -> Image + Send + 'static,
     ) {
+        let status: String = status.into();
         self.commit_floating();
         let cels_in: Vec<Vec<std::sync::Arc<Image>>> = self.doc.frames.iter().map(|fr| fr.cels.clone()).collect();
         let count: usize = cels_in.iter().map(Vec::len).sum();
         if count * self.doc.w * self.doc.h < BACKGROUND_CHANGE_PIXELS {
             let cels = transform_all(cels_in, &f);
-            self.land_sprite(Outcome::Sprite { w, h, cels }, status);
+            self.land_sprite(Outcome::Sprite { w, h, cels }, &status);
             return;
         }
         if !self.background_is_free() {
@@ -642,7 +643,7 @@ impl App {
     }
 
     /// Starts `work` on a worker thread, to be applied by `finish_pending_change`.
-    fn spawn_change(&mut self, status: &'static str, work: impl FnOnce() -> Outcome + Send + 'static) {
+    fn spawn_change(&mut self, status: String, work: impl FnOnce() -> Outcome + Send + 'static) {
         let (tx, done) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             // If the change was abandoned, nobody is waiting for the result, so a failed send is fine.
@@ -653,7 +654,7 @@ impl App {
     }
 
     /// Puts a whole-sprite result in place, as one undo step. Refused when the frames no longer match.
-    fn land_sprite(&mut self, outcome: Outcome, status: &'static str) {
+    fn land_sprite(&mut self, outcome: Outcome, status: &str) {
         let Outcome::Sprite { w, h, cels } = outcome else { return };
         if cels.len() != self.doc.frames.len() {
             self.set_status("The sprite changed before the change finished");
@@ -695,7 +696,7 @@ impl App {
             return;
         };
         if let Outcome::Sprite { .. } = outcome {
-            self.land_sprite(outcome, pending.status);
+            self.land_sprite(outcome, &pending.status);
             return;
         }
         let Outcome::Pixels(changes) = outcome else { return };
@@ -2371,6 +2372,22 @@ mod background_change_tests {
         assert_eq!(app.doc.frames[1].cels[0].get(255, 0), [1, 2, 3, 255], "every frame is flipped");
         app.run(Cmd::Undo);
         assert_eq!(app.cel().get(0, 0), before.get(0, 0), "one undo restores the sprite");
+    }
+
+    #[test]
+    fn a_large_crop_is_worked_out_on_a_worker_and_undoes_in_one_step() {
+        let mut app = large_app();
+        let before = app.cel().clone();
+        app.selection = Some(IRect::new(0, 0, 128, 64));
+        app.run(Cmd::CropSprite);
+        assert!(app.pending_change.is_some(), "a 256 by 256 crop runs in the background");
+        app.finish_pending_change(true);
+        assert_eq!((app.doc.w, app.doc.h), (128, 64));
+        assert_eq!(app.cel().get(3, 3), before.get(3, 3), "the kept pixels stay put");
+        assert_eq!(app.status, "Cropped to 128 × 64");
+        app.run(Cmd::Undo);
+        assert_eq!((app.doc.w, app.doc.h), (256, 256));
+        assert_eq!(app.cel().get(3, 3), before.get(3, 3));
     }
 
     #[test]
