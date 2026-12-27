@@ -27,12 +27,18 @@ enum Outcome {
     Sprite { w: usize, h: usize, cels: Vec<Vec<std::sync::Arc<Image>>> },
 }
 
-/// Runs `f` on every cel, keeping the frames' shape.
+/// Runs `f` on the cels that `keep` marks, keeping the frames' shape. The other cels are passed on as they are.
 fn transform_all(
     cels: Vec<Vec<std::sync::Arc<Image>>>,
+    keep: &[Vec<bool>],
     f: &impl Fn(&Image) -> Image,
 ) -> Vec<Vec<std::sync::Arc<Image>>> {
-    cels.into_iter().map(|frame| frame.iter().map(|c| std::sync::Arc::new(f(c))).collect()).collect()
+    cels.into_iter()
+        .zip(keep)
+        .map(|(frame, kept)| {
+            frame.into_iter().zip(kept).map(|(c, &k)| if k { std::sync::Arc::new(f(&c)) } else { c }).collect()
+        })
+        .collect()
 }
 
 /// Whether the selection `selection`, with its `mask`, picks (x, y). A mask counts only with its own rectangle.
@@ -613,19 +619,34 @@ impl App {
         status: impl Into<String>,
         f: impl Fn(&Image) -> Image + Send + 'static,
     ) {
+        self.scoped_command(w, h, status, |_, _| true, f);
+    }
+
+    /// Like `sprite_command`, but only the cels that `keep(frame, layer)` accepts change. The canvas is set to `w` by
+    /// `h` either way.
+    pub(crate) fn scoped_command(
+        &mut self,
+        w: usize,
+        h: usize,
+        status: impl Into<String>,
+        keep: impl Fn(usize, usize) -> bool,
+        f: impl Fn(&Image) -> Image + Send + 'static,
+    ) {
         let status: String = status.into();
         self.commit_floating();
         let cels_in: Vec<Vec<std::sync::Arc<Image>>> = self.doc.frames.iter().map(|fr| fr.cels.clone()).collect();
-        let count: usize = cels_in.iter().map(Vec::len).sum();
+        let keep: Vec<Vec<bool>> =
+            cels_in.iter().enumerate().map(|(fi, frame)| (0..frame.len()).map(|li| keep(fi, li)).collect()).collect();
+        let count: usize = keep.iter().flatten().filter(|&&k| k).count();
         if count * self.doc.w * self.doc.h < BACKGROUND_CHANGE_PIXELS {
-            let cels = transform_all(cels_in, &f);
+            let cels = transform_all(cels_in, &keep, &f);
             self.land_sprite(Outcome::Sprite { w, h, cels }, &status);
             return;
         }
         if !self.background_is_free() {
             return;
         }
-        self.spawn_change(status, move || Outcome::Sprite { w, h, cels: transform_all(cels_in, &f) });
+        self.spawn_change(status, move || Outcome::Sprite { w, h, cels: transform_all(cels_in, &keep, &f) });
     }
 
     /// Whether a background change may start now. Commits any floating pixels first, and says why not otherwise.
@@ -2388,6 +2409,21 @@ mod background_change_tests {
         app.run(Cmd::Undo);
         assert_eq!((app.doc.w, app.doc.h), (256, 256));
         assert_eq!(app.cel().get(3, 3), before.get(3, 3));
+    }
+
+    #[test]
+    fn a_large_flip_of_part_of_the_sprite_changes_only_the_kept_cels() {
+        let mut app = large_app();
+        app.doc.new_frame_after(0);
+        app.doc.cel_mut(0, 0).set(0, 0, [1, 2, 3, 255]);
+        app.doc.cel_mut(1, 0).set(0, 0, [4, 5, 6, 255]);
+        app.scoped_command(256, 256, "", |fi, _| fi == 1, |c| c.flipped_h());
+        assert!(app.pending_change.is_some(), "a large partial flip runs in the background");
+        app.finish_pending_change(true);
+        assert_eq!(app.doc.frames[0].cels[0].get(0, 0), [1, 2, 3, 255], "the frame left out is unchanged");
+        assert_eq!(app.doc.frames[1].cels[0].get(255, 0), [4, 5, 6, 255], "the frame kept is flipped");
+        app.run(Cmd::Undo);
+        assert_eq!(app.doc.frames[1].cels[0].get(0, 0), [4, 5, 6, 255], "one undo restores it");
     }
 
     #[test]

@@ -1189,26 +1189,6 @@ impl Sprite {
         })
     }
 
-    /// Like `map_cels`, but only the cels that `keep(frame, layer)` accepts change. The canvas is
-    /// set to `w` by `h`, which the caller keeps as it is when only some cels change.
-    pub fn map_cels_where(
-        &mut self,
-        w: usize,
-        h: usize,
-        keep: impl Fn(usize, usize) -> bool,
-        f: impl Fn(&Image) -> Image,
-    ) {
-        for (fi, fr) in self.frames.iter_mut().enumerate() {
-            for (li, c) in fr.cels.iter_mut().enumerate() {
-                if keep(fi, li) {
-                    *c = Arc::new(f(c.as_ref()));
-                }
-            }
-        }
-        self.w = w;
-        self.h = h;
-    }
-
     pub fn map_cels(&mut self, w: usize, h: usize, f: impl Fn(&Image) -> Image) {
         for fr in &mut self.frames {
             for c in &mut fr.cels {
@@ -1996,20 +1976,6 @@ mod transform_tests {
         let mid = out.get(1, 0);
         assert_eq!([mid[0], mid[1], mid[2]], [255, 0, 0], "the colour is still red");
         assert!(mid[3] > 0 && mid[3] < 255, "and it fades out");
-    }
-
-    #[test]
-    fn a_cel_map_changes_only_the_cels_it_keeps() {
-        let mut s = Sprite::new(2, 2);
-        s.layers.push(Layer::new("Top"));
-        for f in &mut s.frames {
-            f.cels.push(Arc::new(Image::new(2, 2)));
-        }
-        s.cel_mut(0, 0).set(0, 0, RED);
-        s.cel_mut(0, 1).set(0, 0, RED);
-        s.map_cels_where(2, 2, |_, layer| layer == 1, |c| c.flipped_h());
-        assert_eq!(s.cel(0, 0).get(0, 0), RED, "the bottom layer is kept");
-        assert_eq!(s.cel(0, 1).get(1, 0), RED, "the top layer is flipped");
     }
 }
 

@@ -4379,15 +4379,9 @@ impl App {
                         _ => Image::rotated_ccw,
                     };
                     let (cw, ch) = if quarter { (h, w) } else { (w, h) };
-                    if scope == TransformScope::Sprite {
-                        self.sprite_command(cw, ch, "", op);
-                    } else {
-                        self.push_undo();
-                        let current = (self.frame, self.layer);
-                        let frames = self.frame_range();
-                        self.doc.map_cels_where(cw, ch, |fi, li| scope.covers(fi, li, current, &frames), op);
-                        self.selection = None;
-                    }
+                    let current = (self.frame, self.layer);
+                    let frames = self.frame_range();
+                    self.scoped_command(cw, ch, "", |fi, li| scope.covers(fi, li, current, &frames), op);
                 }
             }
             SetTransformScope(scope) => self.transform_scope = scope,
