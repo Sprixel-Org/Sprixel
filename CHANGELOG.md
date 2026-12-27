@@ -6,6 +6,11 @@ All notable changes to this project will be documented in this file. See [conven
 
 ### :sparkles: Enhancements:
 
+* run partial flips and turns on a worker thread ([9d35dc1](https://github.com/Sprixel-Org/Sprixel/commit/9d35dc1))
+* run crop, trim and canvas size on a worker thread ([bf71547](https://github.com/Sprixel-Org/Sprixel/commit/bf71547))
+* run whole-sprite flips, turns, skew, shear and resize on a worker thread ([3a29afb](https://github.com/Sprixel-Org/Sprixel/commit/3a29afb))
+* work out large dialog previews on a worker thread ([845b6ad](https://github.com/Sprixel-Org/Sprixel/commit/845b6ad))
+* run dialog filters and colour replacements on a worker thread ([a2ee92e](https://github.com/Sprixel-Org/Sprixel/commit/a2ee92e))
 * add Sprixel's own file selector for Open and Save ([674e409](https://github.com/Sprixel-Org/Sprixel/commit/674e409))
 * add Arctic, Autumn, Cherry Blossom and Coffee built-in themes ([76161be](https://github.com/Sprixel-Org/Sprixel/commit/76161be))
 * run large filters and colour changes on a worker thread ([5e32d5e](https://github.com/Sprixel-Org/Sprixel/commit/5e32d5e))
