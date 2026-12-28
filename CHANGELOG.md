@@ -26,6 +26,7 @@ All notable changes to this project will be documented in this file. See [conven
 
 ### :books: Documentation:
 
+* blog post for Sprixel 0.4.5 ([0d55ffb](https://github.com/Sprixel-Org/Sprixel/commit/0d55ffb))
 * record that the interface is rebuilt each frame by design ([ecb4653](https://github.com/Sprixel-Org/Sprixel/commit/ecb4653))
 * blog post for Sprixel 0.4.4 ([2aebd09](https://github.com/Sprixel-Org/Sprixel/commit/2aebd09))
 
