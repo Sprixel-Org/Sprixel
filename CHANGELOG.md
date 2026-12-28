@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file. See [conven
 
 ### :books: Documentation:
 
+* list the AppImage in the 0.4.5 post ([e8fb006](https://github.com/Sprixel-Org/Sprixel/commit/e8fb006))
 * blog post for Sprixel 0.4.5 ([0d55ffb](https://github.com/Sprixel-Org/Sprixel/commit/0d55ffb))
 
 ### :gear: Meta:
