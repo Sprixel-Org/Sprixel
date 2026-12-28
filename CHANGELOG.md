@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file. See [conven
 
 ### :sparkles: Enhancements:
 
+* implement multithreaded operations for large selection transformations ([0c84d44](https://github.com/Sprixel-Org/Sprixel/commit/0c84d44))
 * run partial flips and turns on a worker thread ([9d35dc1](https://github.com/Sprixel-Org/Sprixel/commit/9d35dc1))
 * run crop, trim and canvas size on a worker thread ([bf71547](https://github.com/Sprixel-Org/Sprixel/commit/bf71547))
 * run whole-sprite flips, turns, skew, shear and resize on a worker thread ([3a29afb](https://github.com/Sprixel-Org/Sprixel/commit/3a29afb))
