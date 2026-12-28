@@ -2219,6 +2219,8 @@ impl App {
     /// Runs a flip or turn of the selected pixels, and reports what happened.
     fn selection_op(&mut self, op: SelOp) {
         match self.transform_selection(op) {
+            // A large block lands later, and sets its own status.
+            Ok(()) if self.pending_change.is_some() => {}
             Ok(()) => self.set_status("Selection changed"),
             Err(e) => self.set_status(e),
         }

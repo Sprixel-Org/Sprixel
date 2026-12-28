@@ -25,6 +25,8 @@ enum Outcome {
     Pixels(Vec<(i32, i32, Rgba)>),
     /// The new canvas size and the new cels of every frame, one list per frame.
     Sprite { w: usize, h: usize, cels: Vec<Vec<std::sync::Arc<Image>>> },
+    /// A turned or scaled selection block and its mask, to go back in the selection `r`.
+    Selected { r: IRect, turned: Image, mask: Image },
 }
 
 /// Runs `f` on the cels that `keep` marks, keeping the frames' shape. The other cels are passed on as they are.
@@ -600,7 +602,8 @@ impl App {
         &mut self,
         work: impl FnOnce(Image, IRect, Option<IRect>, Option<SelectionMask>) -> Vec<(i32, i32, Rgba)> + Send + 'static,
     ) {
-        if !self.background_is_free() {
+        if let Err(e) = self.background_is_free() {
+            self.set_status(e);
             return;
         }
         let bounds = self.doc.bounds();
@@ -643,24 +646,42 @@ impl App {
             self.land_sprite(Outcome::Sprite { w, h, cels }, &status);
             return;
         }
-        if !self.background_is_free() {
+        if let Err(e) = self.background_is_free() {
+            self.set_status(e);
             return;
         }
         self.spawn_change(status, move || Outcome::Sprite { w, h, cels: transform_all(cels_in, &keep, &f) });
     }
 
     /// Whether a background change may start now. Commits any floating pixels first, and says why not otherwise.
-    fn background_is_free(&mut self) -> bool {
+    fn background_is_free(&mut self) -> Result<(), &'static str> {
         self.commit_floating();
         if self.pending_change.is_some() {
-            self.set_status("Still working on the last change");
-            return false;
+            return Err("Still working on the last change");
         }
         if self.drag.is_some() {
-            self.set_status("Finish the stroke first");
-            return false;
+            return Err("Finish the stroke first");
         }
-        true
+        Ok(())
+    }
+
+    /// Replaces the selected block `r` with what `work` returns, as one undo step. A large block is worked out on a
+    /// worker thread and lands when it finishes; a small one is done at once.
+    fn replace_selection_with(
+        &mut self,
+        r: IRect,
+        work: impl FnOnce() -> (Image, Image) + Send + 'static,
+    ) -> Result<(), String> {
+        if ((r.w * r.h) as usize) < BACKGROUND_CHANGE_PIXELS {
+            let (turned, mask) = work();
+            return self.replace_selection(r, turned, mask, (r.x, r.y));
+        }
+        self.background_is_free()?;
+        self.spawn_change("Selection changed".into(), move || {
+            let (turned, mask) = work();
+            Outcome::Selected { r, turned, mask }
+        });
+        Ok(())
     }
 
     /// Starts `work` on a worker thread, to be applied by `finish_pending_change`.
@@ -720,6 +741,17 @@ impl App {
             self.land_sprite(outcome, &pending.status);
             return;
         }
+        if let Outcome::Selected { r, turned, mask } = outcome {
+            if pending.frame != self.frame || pending.layer != self.layer {
+                self.set_status("The change no longer has a cel to go on");
+                return;
+            }
+            match self.replace_selection(r, turned, mask, (r.x, r.y)) {
+                Ok(()) => self.set_status(pending.status),
+                Err(e) => self.set_status(e),
+            }
+            return;
+        }
         let Outcome::Pixels(changes) = outcome else { return };
         if changes.is_empty() {
             self.set_status("No pixels to change");
@@ -741,9 +773,7 @@ impl App {
     /// it can be moved afterwards; a turn that would leave the canvas is refused.
     pub(crate) fn transform_selection(&mut self, op: SelOp) -> Result<(), String> {
         let (r, content, mask) = self.selection_parts()?;
-        let turned = op.apply(&content);
-        let mask = op.apply(&mask);
-        self.replace_selection(r, turned, mask, (r.x, r.y))
+        self.replace_selection_with(r, move || (op.apply(&content), op.apply(&mask)))
     }
 
     /// Scales the selected pixels to `w` by `h`, keeping the top-left corner. Nearest neighbour keeps
@@ -754,8 +784,10 @@ impl App {
             return Err(format!("Width and height must be 1 to {}", crate::app::MAX_SIDE));
         }
         let (r, content, mask) = self.selection_parts()?;
-        let scaled = if smooth { content.scaled_smooth(w, h) } else { content.scaled(w, h) };
-        self.replace_selection(r, scaled, mask.scaled(w, h), (r.x, r.y))
+        self.replace_selection_with(r, move || {
+            let scaled = if smooth { content.scaled_smooth(w, h) } else { content.scaled(w, h) };
+            (scaled, mask.scaled(w, h))
+        })
     }
 
     /// Turns the selected pixels by `degrees` clockwise (RotSprite), after scaling them to `size`
@@ -2424,6 +2456,33 @@ mod background_change_tests {
         assert_eq!(app.doc.frames[1].cels[0].get(255, 0), [4, 5, 6, 255], "the frame kept is flipped");
         app.run(Cmd::Undo);
         assert_eq!(app.doc.frames[1].cels[0].get(0, 0), [4, 5, 6, 255], "one undo restores it");
+    }
+
+    #[test]
+    fn a_large_selection_flip_is_worked_out_on_a_worker_and_undoes_in_one_step() {
+        let mut app = large_app();
+        let before = app.cel().clone();
+        app.selection = Some(IRect::new(0, 0, 256, 256));
+        app.transform_selection(SelOp::FlipH).unwrap();
+        assert!(app.pending_change.is_some(), "a 256 by 256 selection flip runs in the background");
+        assert_eq!(app.cel().get(0, 0), before.get(0, 0), "nothing changes until the worker finishes");
+        app.finish_pending_change(true);
+        assert_eq!(app.cel().get(0, 0), before.get(255, 0), "the block is flipped");
+        assert_eq!(app.status, "Selection changed");
+        app.run(Cmd::Undo);
+        assert_eq!(app.cel().get(0, 0), before.get(0, 0), "one undo restores the block");
+    }
+
+    #[test]
+    fn a_large_selection_scale_is_worked_out_on_a_worker() {
+        let mut app = large_app();
+        let before = app.cel().clone();
+        app.selection = Some(IRect::new(0, 0, 256, 256));
+        app.scale_selection(128, 128, false).unwrap();
+        assert!(app.pending_change.is_some(), "a 256 by 256 selection scale runs in the background");
+        app.finish_pending_change(true);
+        assert_eq!(app.selection, Some(IRect::new(0, 0, 128, 128)));
+        assert_eq!(app.cel().get(0, 0), before.get(0, 0), "the block is scaled");
     }
 
     #[test]
