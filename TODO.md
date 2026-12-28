@@ -4,7 +4,7 @@ Sprixel is a pixel-art and animation editor written in Rust. It is an independen
 
 | | |
 |---|---|
-| Version | 0.4.4 |
+| Version | 0.4.5 |
 | Language | Rust |
 | Interface | Custom desktop UI |
 | Renderer | Software drawing with wgpu presentation and software fallback; GPU drawing is planned under [Performance and rendering](#24-performance-and-rendering) |
