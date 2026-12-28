@@ -31,6 +31,7 @@ All notable changes to this project will be documented in this file. See [conven
 
 ### :gear: Meta:
 
+* bump to 0.4.5 ([0d6c1f7](https://github.com/Sprixel-Org/Sprixel/commit/0d6c1f7))
 * list 0.4.4 for the update check ([ccd2c42](https://github.com/Sprixel-Org/Sprixel/commit/ccd2c42))
 
 ## [Sprixel 0.4.4](https://github.com/Sprixel-Org/Sprixel/tree/v0.4.4) - (23, December 2026)
