@@ -8,7 +8,11 @@ All notable changes to this project will be documented in this file. See [conven
 
 * blog post for Sprixel 0.4.5 ([0d55ffb](https://github.com/Sprixel-Org/Sprixel/commit/0d55ffb))
 
-## [v0.4.5](https://github.com/Sprixel-Org/Sprixel/tree/v0.4.5) - (28, December 2026)
+### :gear: Meta:
+
+* list 0.4.5 for the update check ([d8e73d3](https://github.com/Sprixel-Org/Sprixel/commit/d8e73d3))
+
+## [Sprixel 0.4.5](https://github.com/Sprixel-Org/Sprixel/tree/v0.4.5) - (28, December 2026)
 
 ### :sparkles: Enhancements:
 
