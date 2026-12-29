@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file. See [conven
 
 ## [v0.4.5 → Unreleased](https://github.com/Sprixel-Org/Sprixel/tree/main) - In Development
 
+### :sparkles: Enhancements:
+
+* free transform and perspective of a large selection on a worker thread ([0671dd3](https://github.com/Sprixel-Org/Sprixel/commit/0671dd3))
+
 ### :books: Documentation:
 
 * list the AppImage in the 0.4.5 post ([e8fb006](https://github.com/Sprixel-Org/Sprixel/commit/e8fb006))
