@@ -19,14 +19,17 @@ pub(crate) struct PendingChange {
     status: String,
 }
 
+/// A selection transform's result: the new pixels, their mask and the top-left corner they go at.
+type Turned = Result<(Image, Image, (i32, i32)), String>;
+
 /// What a worker thread produced.
 enum Outcome {
     /// Changed pixels of the current cel.
     Pixels(Vec<(i32, i32, Rgba)>),
     /// The new canvas size and the new cels of every frame, one list per frame.
     Sprite { w: usize, h: usize, cels: Vec<Vec<std::sync::Arc<Image>>> },
-    /// A turned or scaled selection block and its mask, to go back in the selection `r`.
-    Selected { r: IRect, turned: Image, mask: Image },
+    /// A turned or scaled selection block, its mask and where it goes, or why it could not be made.
+    Selected { r: IRect, result: Turned },
 }
 
 /// Runs `f` on the cels that `keep` marks, keeping the frames' shape. The other cels are passed on as they are.
@@ -109,6 +112,16 @@ pub enum SelOp {
     Half,
     /// A quarter turn anticlockwise.
     Anticlockwise,
+}
+
+/// The message for a turn of a selection that is too big for the padded picture.
+const TOO_BIG_TURN: &str = "Turning a selection works up to about 100 × 100 pixels";
+
+/// The padding that lets a `w` by `h` picture turn by any angle without losing a corner, and the padded
+/// width and height. Returned as (padding, width, height).
+fn turn_pad(w: usize, h: usize) -> (usize, usize, usize) {
+    let pad = (((w * w + h * h) as f64).sqrt() / 2.0).ceil() as usize + 1;
+    (pad, w + 2 * pad, h + 2 * pad)
 }
 
 impl SelOp {
@@ -665,22 +678,20 @@ impl App {
         Ok(())
     }
 
-    /// Replaces the selected block `r` with what `work` returns, as one undo step. A large block is worked out on a
-    /// worker thread and lands when it finishes; a small one is done at once.
+    /// Replaces the selected block `r` with what `work` returns, as one undo step. `pixels` is the size of the work,
+    /// and a large one is worked out on a worker thread and lands when it finishes; a small one is done at once.
     fn replace_selection_with(
         &mut self,
         r: IRect,
-        work: impl FnOnce() -> (Image, Image) + Send + 'static,
+        pixels: usize,
+        work: impl FnOnce() -> Turned + Send + 'static,
     ) -> Result<(), String> {
-        if ((r.w * r.h) as usize) < BACKGROUND_CHANGE_PIXELS {
-            let (turned, mask) = work();
-            return self.replace_selection(r, turned, mask, (r.x, r.y));
+        if pixels < BACKGROUND_CHANGE_PIXELS {
+            let (turned, mask, at) = work()?;
+            return self.replace_selection(r, turned, mask, at);
         }
         self.background_is_free()?;
-        self.spawn_change("Selection changed".into(), move || {
-            let (turned, mask) = work();
-            Outcome::Selected { r, turned, mask }
-        });
+        self.spawn_change("Selection changed".into(), move || Outcome::Selected { r, result: work() });
         Ok(())
     }
 
@@ -741,12 +752,12 @@ impl App {
             self.land_sprite(outcome, &pending.status);
             return;
         }
-        if let Outcome::Selected { r, turned, mask } = outcome {
+        if let Outcome::Selected { r, result } = outcome {
             if pending.frame != self.frame || pending.layer != self.layer {
                 self.set_status("The change no longer has a cel to go on");
                 return;
             }
-            match self.replace_selection(r, turned, mask, (r.x, r.y)) {
+            match result.and_then(|(turned, mask, at)| self.replace_selection(r, turned, mask, at)) {
                 Ok(()) => self.set_status(pending.status),
                 Err(e) => self.set_status(e),
             }
@@ -773,7 +784,8 @@ impl App {
     /// it can be moved afterwards; a turn that would leave the canvas is refused.
     pub(crate) fn transform_selection(&mut self, op: SelOp) -> Result<(), String> {
         let (r, content, mask) = self.selection_parts()?;
-        self.replace_selection_with(r, move || (op.apply(&content), op.apply(&mask)))
+        let pixels = (r.w * r.h) as usize;
+        self.replace_selection_with(r, pixels, move || Ok((op.apply(&content), op.apply(&mask), (r.x, r.y))))
     }
 
     /// Scales the selected pixels to `w` by `h`, keeping the top-left corner. Nearest neighbour keeps
@@ -784,9 +796,10 @@ impl App {
             return Err(format!("Width and height must be 1 to {}", crate::app::MAX_SIDE));
         }
         let (r, content, mask) = self.selection_parts()?;
-        self.replace_selection_with(r, move || {
+        let pixels = ((r.w * r.h) as usize).max(w * h);
+        self.replace_selection_with(r, pixels, move || {
             let scaled = if smooth { content.scaled_smooth(w, h) } else { content.scaled(w, h) };
-            (scaled, mask.scaled(w, h))
+            Ok((scaled, mask.scaled(w, h), (r.x, r.y)))
         })
     }
 
@@ -806,51 +819,57 @@ impl App {
         centre: Option<(f64, f64)>,
     ) -> Result<(), String> {
         let (r, content, mask) = self.selection_parts()?;
-        // Where a picture of this size goes so that its centre is `centre`, or where it was.
-        let place = |w: usize, h: usize, at: (i32, i32)| match centre {
-            Some((cx, cy)) => ((cx - w as f64 / 2.0).round() as i32, (cy - h as f64 / 2.0).round() as i32),
-            None => at,
-        };
-        let (content, mask) = match size {
-            Some((w, h)) => (content.scaled(w, h), mask.scaled(w, h)),
-            None => (content, mask),
-        };
-        // A multiple of a quarter turn is exact, so it turns the pixels as Rotate Selection does, keeping
-        // the top-left corner. Any other angle turns about the centre, where the pixels may fall
-        // between grid lines and RotSprite smooths them.
-        if degrees.rem_euclid(90.0) == 0.0 {
-            let op = match (degrees.rem_euclid(360.0) / 90.0).round() as u32 {
-                1 => Some(SelOp::Clockwise),
-                2 => Some(SelOp::Half),
-                3 => Some(SelOp::Anticlockwise),
-                _ => None,
+        let (w0, h0) = size.unwrap_or((content.w, content.h));
+        let quarter = degrees.rem_euclid(90.0) == 0.0;
+        // Refused before any work starts, so the size can be checked here.
+        let (_, pw, ph) = turn_pad(w0, h0);
+        if !quarter && pw * ph > crate::doc::ROTATE_MAX_PIXELS {
+            return Err(TOO_BIG_TURN.into());
+        }
+        let pixels = ((r.w * r.h) as usize).max(w0 * h0);
+        self.replace_selection_with(r, pixels, move || {
+            // Where a picture of this size goes so that its centre is `centre`, or where it was.
+            let place = |w: usize, h: usize, at: (i32, i32)| match centre {
+                Some((cx, cy)) => ((cx - w as f64 / 2.0).round() as i32, (cy - h as f64 / 2.0).round() as i32),
+                None => at,
             };
-            let (content, mask) = match op {
-                Some(op) => (op.apply(&content), op.apply(&mask)),
+            let (content, mask) = match size {
+                Some((w, h)) => (content.scaled(w, h), mask.scaled(w, h)),
                 None => (content, mask),
             };
-            let at = place(content.w, content.h, (r.x, r.y));
-            return self.replace_selection(r, content, mask, at);
-        }
-        // Pad evenly on every side by enough for any angle, so no corner is cut off as it turns and
-        // the picture's centre is the centre the turn happens about.
-        let (w, h) = (content.w, content.h);
-        let pad = (((w * w + h * h) as f64).sqrt() / 2.0).ceil() as usize + 1;
-        let (pw, ph) = (w + 2 * pad, h + 2 * pad);
-        let too_big = || "Turning a selection works up to about 100 × 100 pixels".to_string();
-        if pw * ph > crate::doc::ROTATE_MAX_PIXELS {
-            return Err(too_big());
-        }
-        let (ox, oy) = (pad as i32, pad as i32);
-        let turn = |img: &Image| img.recanvased(pw, ph, ox, oy).rotated_by(degrees).ok_or_else(too_big);
-        let (turned, turned_mask) = (turn(&content)?, turn(&mask)?);
-        let bounds = turned
-            .content_bounds()
-            .ok_or_else(|| "Nothing is left after turning; RotSprite keeps only colours that fill most of a block, so try a larger selection".to_string())?;
-        let at = (r.x + bounds.x - ox, r.y + bounds.y - oy);
-        let cropped = turned.crop(bounds);
-        let at = place(cropped.w, cropped.h, at);
-        self.replace_selection(r, cropped, turned_mask.crop(bounds), at)
+            // A multiple of a quarter turn is exact, so it turns the pixels as Rotate Selection does, keeping
+            // the top-left corner. Any other angle turns about the centre, where the pixels may fall
+            // between grid lines and RotSprite smooths them.
+            if quarter {
+                let op = match (degrees.rem_euclid(360.0) / 90.0).round() as u32 {
+                    1 => Some(SelOp::Clockwise),
+                    2 => Some(SelOp::Half),
+                    3 => Some(SelOp::Anticlockwise),
+                    _ => None,
+                };
+                let (content, mask) = match op {
+                    Some(op) => (op.apply(&content), op.apply(&mask)),
+                    None => (content, mask),
+                };
+                let at = place(content.w, content.h, (r.x, r.y));
+                return Ok((content, mask, at));
+            }
+            // Pad evenly on every side by enough for any angle, so no corner is cut off as it turns and
+            // the picture's centre is the centre the turn happens about.
+            let (pad, pw, ph) = turn_pad(content.w, content.h);
+            let (ox, oy) = (pad as i32, pad as i32);
+            let turn = |img: &Image| {
+                img.recanvased(pw, ph, ox, oy).rotated_by(degrees).ok_or_else(|| TOO_BIG_TURN.to_string())
+            };
+            let (turned, turned_mask) = (turn(&content)?, turn(&mask)?);
+            let bounds = turned
+                .content_bounds()
+                .ok_or_else(|| "Nothing is left after turning; RotSprite keeps only colours that fill most of a block, so try a larger selection".to_string())?;
+            let at = (r.x + bounds.x - ox, r.y + bounds.y - oy);
+            let cropped = turned.crop(bounds);
+            let at = place(cropped.w, cropped.h, at);
+            Ok((cropped, turned_mask.crop(bounds), at))
+        })
     }
 
     /// Applies the handles shown by Free Transform or Perspective. If the change cannot be made, the
@@ -874,14 +893,17 @@ impl App {
     /// bottom-left) land on `corners`, given in canvas pixels. Nearest neighbour keeps edges hard.
     pub(crate) fn perspective_selection(&mut self, corners: [(f64, f64); 4]) -> Result<(), String> {
         let (r, content, mask) = self.selection_parts()?;
-        let rel = corners.map(|(x, y)| (x - r.x as f64, y - r.y as f64));
-        let no_shape = || "Those corners do not make a shape that can be drawn".to_string();
-        let (warped, at) = content.warped(rel).ok_or_else(no_shape)?;
-        let (warped_mask, mask_at) = mask.warped(rel).ok_or_else(no_shape)?;
-        if at != mask_at {
-            return Err(no_shape());
-        }
-        self.replace_selection(r, warped, warped_mask, (r.x + at.0, r.y + at.1))
+        let pixels = (r.w * r.h) as usize;
+        self.replace_selection_with(r, pixels, move || {
+            let rel = corners.map(|(x, y)| (x - r.x as f64, y - r.y as f64));
+            let no_shape = || "Those corners do not make a shape that can be drawn".to_string();
+            let (warped, at) = content.warped(rel).ok_or_else(no_shape)?;
+            let (warped_mask, mask_at) = mask.warped(rel).ok_or_else(no_shape)?;
+            if at != mask_at {
+                return Err(no_shape());
+            }
+            Ok((warped, warped_mask, (r.x + at.0, r.y + at.1)))
+        })
     }
 
     /// Softens the selection's edge over `n` pixels: each picked pixel is painted more weakly the
@@ -2483,6 +2505,38 @@ mod background_change_tests {
         app.finish_pending_change(true);
         assert_eq!(app.selection, Some(IRect::new(0, 0, 128, 128)));
         assert_eq!(app.cel().get(0, 0), before.get(0, 0), "the block is scaled");
+    }
+
+    #[test]
+    fn a_large_free_transform_with_a_quarter_turn_is_worked_out_on_a_worker() {
+        let mut app = large_app();
+        app.selection = Some(IRect::new(0, 0, 256, 256));
+        app.free_transform_placed(Some((128, 64)), 90.0, None).unwrap();
+        assert!(app.pending_change.is_some(), "a large free transform runs in the background");
+        app.finish_pending_change(true);
+        assert_eq!(app.selection, Some(IRect::new(0, 0, 64, 128)), "scaled to 128 by 64, then turned");
+        assert_eq!(app.status, "Selection changed");
+    }
+
+    #[test]
+    fn a_large_perspective_warp_is_worked_out_on_a_worker() {
+        let mut app = large_app();
+        app.selection = Some(IRect::new(0, 0, 256, 256));
+        let corners = [(0.0, 0.0), (256.0, 0.0), (256.0, 256.0), (0.0, 256.0)];
+        app.perspective_selection(corners).unwrap();
+        assert!(app.pending_change.is_some(), "a large perspective warp runs in the background");
+        app.finish_pending_change(true);
+        assert_eq!(app.status, "Selection changed");
+        assert_eq!(app.selection, Some(IRect::new(0, 0, 256, 256)), "the block keeps its corners");
+    }
+
+    #[test]
+    fn a_large_arbitrary_turn_is_refused_before_any_work_starts() {
+        let mut app = large_app();
+        app.selection = Some(IRect::new(0, 0, 256, 256));
+        assert!(app.free_transform_placed(None, 30.0, None).is_err());
+        assert!(app.pending_change.is_none());
+        assert_eq!(app.selection, Some(IRect::new(0, 0, 256, 256)), "the selection is unchanged");
     }
 
     #[test]
