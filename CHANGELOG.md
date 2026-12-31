@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file. See [conven
 
 ### :sparkles: Enhancements:
 
+* draw the zoomed-out view on the GPU from the sprite's parts ([114aeae](https://github.com/Sprixel-Org/Sprixel/commit/114aeae))
 * free transform and perspective of a large selection on a worker thread ([0671dd3](https://github.com/Sprixel-Org/Sprixel/commit/0671dd3))
 
 ### :books: Documentation:
