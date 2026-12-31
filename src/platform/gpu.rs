@@ -374,12 +374,12 @@ fn vertices(
             let whole = Rect::new(*x, *y, bw * picture.w as i32, bh * picture.h as i32);
             let r = whole.intersect(clip);
             if !r.is_empty() {
-                // Picture pixel (i, j) covers screen pixels from x + i·bw, as on the software path. The drawn part
-                // starts at `origin` within the source texture, so texel coordinates are offset and then scaled.
+                // Picture pixel (i, j) covers screen pixels from x + i·bw, as on the software path. Its source position
+                // is `origin` plus i times `step`, so texel coordinates are that position, scaled to the texture.
                 let (sw, sh) = (picture.source.0 as f32, picture.source.1 as f32);
                 let (fbw, fbh) = (*bw as f32, *bh as f32);
-                let u = |sx: i32| (picture.origin.0 as f32 + (sx - *x) as f32 / fbw) / sw;
-                let v = |sy: i32| (picture.origin.1 as f32 + (sy - *y) as f32 / fbh) / sh;
+                let u = |sx: i32| (picture.origin.0 + (sx - *x) as f32 / fbw * picture.step.0) / sw;
+                let v = |sy: i32| (picture.origin.1 + (sy - *y) as f32 / fbh * picture.step.1) / sh;
                 let uv = [u(r.x), v(r.y), u(r.right()), v(r.bottom())];
                 push_rect(&mut out, r, (w, h), Some(uv), [1.0; 4]);
                 steps.push(Step::Picture { first, slot: pictures.len() });
@@ -2021,6 +2021,46 @@ mod replay_tests {
         let worst = software.iter().zip(&gpu).map(|(&a, &b)| largest_difference(a, b)).max().unwrap_or(0);
         eprintln!("sprite picture: largest difference {worst} levels");
         assert!(worst <= 2, "the GPU sprite differs from the software path by {worst} levels");
+    }
+
+    #[test]
+    fn the_gpu_samples_a_zoomed_out_view_like_the_sprite_pixels_it_maps_to() {
+        use crate::canvas::zoomed_out_sampling;
+        let Some((device, queue)) = offscreen_device() else {
+            eprintln!("no GPU adapter on this machine: the GPU zoomed-out comparison was not run");
+            return;
+        };
+        let scene = Rc::new(sample_scene(false));
+        let (w, h) = (scene.w as i32, scene.h as i32);
+        let whole = shade(&scene, 0, 0, w, h);
+        let vis = Rect::new(10, 5, 50, 40);
+        // Sprite at (3, 2) on screen. Each zoom gives the sprite pixels per screen pixel as `psx` and `step`, as
+        // `draw_sprite` does.
+        for (psx, step) in [(0.37f32, 3), (0.5, 2), (0.25, 4), (0.8, 1), (0.61, 2)] {
+            let (ox, oy) = (3, 2);
+            let map_x = move |px: i32| (((px - ox) as f32 / psx).floor() as i32).min(w - 1);
+            let map_y = move |py: i32| ((py - oy) * step).min(h - 1);
+            let cpu_whole = whole.clone();
+            let (origin, step_xy) = zoomed_out_sampling(vis, (ox, oy), psx, step);
+            let picture = Picture::sampled(vis.w as usize, vis.h as usize, origin, step_xy, scene.clone(), move || {
+                (vis.y..vis.bottom())
+                    .flat_map(|py| (vis.x..vis.right()).map(move |px| (px, py)))
+                    .map(|(px, py)| cpu_whole[(map_y(py) * w + map_x(px)) as usize])
+                    .collect()
+            });
+            let mut cv = Canvas::new(96, 72);
+            cv.clear(0x101010);
+            cv.picture(Rc::new(picture), vis.x, vis.y, 1, 1);
+            let gpu = draw_on_gpu(&device, &queue, &cv);
+            let mut worst = 0;
+            for py in vis.y..vis.bottom() {
+                for px in vis.x..vis.right() {
+                    let expected = whole[(map_y(py) * w + map_x(px)) as usize];
+                    worst = worst.max(largest_difference(expected, gpu[py as usize * 96 + px as usize]));
+                }
+            }
+            assert!(worst <= 1, "zoom {psx}/{step}: the GPU differs from the sprite pixels by {worst} levels");
+        }
     }
 }
 

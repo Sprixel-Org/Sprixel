@@ -478,13 +478,28 @@ fn push_run(runs: &mut Vec<(Rect, u32, u32)>, row_start: usize, cell: Rect, colo
     }
 }
 
+/// The GPU sampling (`Picture::sampled`) of the zoomed-out view's `vis`, whose sprite is at `sprite_origin` on screen.
+/// Screen pixel px samples sprite column (px - ox) / psx and sprite row (py - oy) × step, as `draw_sprite` maps them.
+/// The picture pixel's centre must land there, so the GPU takes the texel that holds it.
+pub(crate) fn zoomed_out_sampling(vis: Rect, (ox, oy): (i32, i32), psx: f32, step: i32) -> ((f32, f32), (f32, f32)) {
+    // shortcut: positions on a whole texel edge are nudged into their texel, so float rounding on the GPU cannot take
+    // the texel below. A position within this nudge of the next texel can still take that one; upgrade to exact
+    // texel indices if a sprite ever shows it.
+    const NUDGE: f32 = 1e-3;
+    let origin =
+        ((vis.x - ox) as f32 / psx - 0.5 / psx + NUDGE, ((vis.y - oy) * step) as f32 - 0.5 * step as f32 + NUDGE);
+    (origin, (1.0 / psx, step as f32))
+}
+
 /// The colours of the screen pixels `vis` of a zoomed-out sprite. Each screen pixel takes the sprite pixel that
-/// `map_x` and `map_y` give for its column and row. Only the sprite pixels the screen shows are worked out, each once,
-/// and only when the colours are first needed.
+/// `map_x` and `map_y` give for its column and row. The GPU samples `scene` with the same map, from `origin` and
+/// `step` (see `Picture::sampled`). Only the sprite pixels the screen shows are worked out on the CPU, each once,
+/// and only when a software draw first needs them.
 fn zoomed_out_picture(
     scene: Rc<SpriteLayers>,
     cache: Rc<std::cell::RefCell<FilterCache>>,
     vis: Rect,
+    (origin, step): ((f32, f32), (f32, f32)),
     map_x: impl Fn(i32) -> i32,
     map_y: impl Fn(i32) -> i32,
 ) -> Picture {
@@ -499,8 +514,9 @@ fn zoomed_out_picture(
     let cols: Vec<usize> = sprite_x.iter().map(|x| xs.binary_search(x).unwrap_or(0)).collect();
     let rows: Vec<usize> = sprite_y.iter().map(|y| ys.binary_search(y).unwrap_or(0)).collect();
     let (w, h) = (vis.w.max(0) as usize, vis.h.max(0) as usize);
-    Picture::computed(w, h, move || {
-        let picked = shade_at(&scene, &xs, &ys, Some(&cache));
+    let cpu_scene = scene.clone();
+    Picture::sampled(w, h, origin, step, scene, move || {
+        let picked = shade_at(&cpu_scene, &xs, &ys, Some(&cache));
         let mut out = Vec::with_capacity(cols.len() * rows.len());
         for &row in &rows {
             out.extend(cols.iter().map(|&col| picked[row * xs.len() + col]));
@@ -700,8 +716,11 @@ fn draw_sprite(app: &App, c: &mut Ctx, view: Rect) {
         let step = (1.0 / z).round() as i32;
         let dx_of = |px: i32| (((px - ox) as f32 / app.pixel_scale_x()).floor() as i32).min(w - 1);
         let dy_of = |py: i32| ((py - oy) * step).min(h - 1);
+        // Screen pixel px samples sprite position (px - ox) / psx, so its picture pixel's centre must land there:
+        // the GPU takes the texel that holds it, as `dx_of` does. Rows step by `step` sprite pixels.
+        let sampling = zoomed_out_sampling(vis, (ox, oy), app.pixel_scale_x(), step);
         // The visible screen pixels are one picture, drawn 1:1, so the GPU draws them in one step.
-        let picture = zoomed_out_picture(scene.clone(), app.filter_cache.clone(), vis, dx_of, dy_of);
+        let picture = zoomed_out_picture(scene.clone(), app.filter_cache.clone(), vis, sampling, dx_of, dy_of);
         c.cv.picture(Rc::new(picture), vis.x, vis.y, 1, 1);
     }
 
@@ -1478,7 +1497,9 @@ mod tests {
         let vis = Rect::new(5, 7, 13, 9);
         let (map_x, map_y) = (|px: i32| ((px - 5) / 3).min(w as i32 - 1), |py: i32| ((py - 7) / 2).min(h as i32 - 1));
         let cache = Rc::new(std::cell::RefCell::new(FilterCache::default()));
-        let picture = zoomed_out_picture(Rc::new(scene), cache, vis, map_x, map_y);
+        // The GPU's sampling for the same maps: three screen pixels to a sprite column, half a sprite row to a screen row.
+        let sampling = ((-1.0 / 6.0, -0.25), (1.0 / 3.0, 0.5));
+        let picture = zoomed_out_picture(Rc::new(scene), cache, vis, sampling, map_x, map_y);
         assert_eq!((picture.w, picture.h), (13, 9));
         let pixels = picture.pixels();
         for py in vis.y..vis.bottom() {

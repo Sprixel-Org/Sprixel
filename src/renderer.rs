@@ -33,7 +33,9 @@ pub struct Picture {
     /// The drawn part's size, in pixels.
     pub w: usize,
     pub h: usize,
-    pub origin: (usize, usize),
+    /// Where picture pixel (0, 0) samples the source, and how many source pixels each picture pixel steps over.
+    pub origin: (f32, f32),
+    pub step: (f32, f32),
     pub source: (usize, usize),
     pub scene: Option<Rc<SpriteLayers>>,
     pixels: OnceCell<Vec<u32>>,
@@ -44,7 +46,16 @@ impl Picture {
     /// A picture of the given colours, `w` across.
     #[cfg(test)]
     pub fn from_pixels(w: usize, h: usize, pixels: Vec<u32>) -> Self {
-        Self { w, h, origin: (0, 0), source: (w, h), scene: None, pixels: OnceCell::from(pixels), cpu: None }
+        Self {
+            w,
+            h,
+            origin: (0.0, 0.0),
+            step: (1.0, 1.0),
+            source: (w, h),
+            scene: None,
+            pixels: OnceCell::from(pixels),
+            cpu: None,
+        }
     }
 
     /// The sprite's part at `origin` with size `w` by `h`, from `scene`. `cpu` gives the same colours on the CPU,
@@ -56,21 +67,30 @@ impl Picture {
         scene: Rc<SpriteLayers>,
         cpu: impl Fn() -> Vec<u32> + 'static,
     ) -> Self {
+        let origin = (origin.0 as f32, origin.1 as f32);
+        Self::sampled(w, h, origin, (1.0, 1.0), scene, cpu)
+    }
+
+    /// Like `lazy`, but picture pixel `i` samples the source at `origin + i × step`, so the GPU can sample it with
+    /// any step, such as the source pixels a zoomed-out view shows.
+    pub fn sampled(
+        w: usize,
+        h: usize,
+        origin: (f32, f32),
+        step: (f32, f32),
+        scene: Rc<SpriteLayers>,
+        cpu: impl Fn() -> Vec<u32> + 'static,
+    ) -> Self {
         Self {
             w,
             h,
             origin,
+            step,
             source: (scene.w, scene.h),
             scene: Some(scene),
             pixels: OnceCell::new(),
             cpu: Some(Box::new(cpu)),
         }
-    }
-
-    /// A picture of `w` by `h` colours that `cpu` works out, with no sprite behind it: the GPU uploads the colours
-    /// as it does for `from_pixels`. `cpu` is called at most once, and only if the colours are needed.
-    pub fn computed(w: usize, h: usize, cpu: impl Fn() -> Vec<u32> + 'static) -> Self {
-        Self { w, h, origin: (0, 0), source: (w, h), scene: None, pixels: OnceCell::new(), cpu: Some(Box::new(cpu)) }
     }
 
     /// The colours of the drawn part, row by row.
